@@ -1,0 +1,249 @@
+name: Build SleepingDogsiOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      russian_language:
+        description: "Force Russian (--kernel.user_language=12)"
+        type: boolean
+        default: true
+      unlock_60fps:
+        description: "Unlock 30 FPS and cap at 60 FPS"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout private repo (with default.xex)
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & install build tools
+        run: |
+          set -euo pipefail
+          echo "iOS SDK version: $(xcrun --sdk iphoneos --show-sdk-version)"
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+
+      - name: Clone ibuhs/SleepingDogsiOS
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ibuhs/SleepingDogsiOS.git upstream
+
+      - name: Apply Russian & 60 FPS patches
+        env:
+          ENABLE_RU: ${{ inputs.russian_language }}
+          ENABLE_60: ${{ inputs.unlock_60fps }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          from pathlib import Path
+
+          if os.environ["ENABLE_RU"] == "true":
+              p = Path("upstream/ios-app/main.mm")
+              s = p.read_text(encoding="utf-8")
+              needle = '"--kernel.headless=true",'
+              assert needle in s, "Anchor not found in ios-app/main.mm"
+              s = s.replace(needle, needle + '\n        "--kernel.user_language=12",', 1)
+              p.write_text(s, encoding="utf-8")
+              print("Patched ios-app/main.mm -> Russian language (12)")
+
+          if os.environ["ENABLE_60"] == "true":
+              p = Path("upstream/renderer_options.h")
+              s = p.read_text(encoding="utf-8")
+              needle = 'options += " --metal_prebuild_stored_pipelines=true";'
+              assert needle in s, "Anchor not found in renderer_options.h"
+              s = s.replace(
+                  needle,
+                  'options += " --metal_prebuild_stored_pipelines=true --guest_display_refresh_cap=false --framerate_limit=60";',
+                  1,
+              )
+              p.write_text(s, encoding="utf-8")
+              print("Patched renderer_options.h -> 60 FPS cap")
+          EOF
+
+      - name: Verify default.xex & stage local/
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, shutil
+          from pathlib import Path
+
+          candidates = [p for p in Path(".").iterdir() if p.is_file() and p.name.lower() == "default.xex"]
+          assert candidates, "default.xex not found in repository root"
+          xex_src = candidates[0]
+
+          project = Path("upstream").resolve()
+          local = project / "local"
+          data = xex_src.read_bytes()
+          actual = hashlib.sha256(data).hexdigest()
+
+          manifest = json.loads((project / "disc-manifest.json").read_text(encoding="utf-8"))
+          expected_hashes = [
+              h for d in manifest["discs"].values()
+              for name, h in d["executables"].items()
+              if name.lower() == "default.xex"
+          ]
+          assert actual in expected_hashes, f"SHA256 mismatch: {actual} not in {expected_hashes}"
+          print(f"Verified default.xex SHA256: {actual}")
+
+          (local / "input").mkdir(parents=True, exist_ok=True)
+          (local / "input/default.xex").write_bytes(data)
+          shutil.copy2(project / "sleepingdogs_manifest.toml", local / "sleepingdogs_manifest.toml")
+          (local / "templates/codegen").mkdir(parents=True, exist_ok=True)
+          shutil.copy2(project / "templates/codegen/register_cpp.inja", local / "templates/codegen/register_cpp.inja")
+          (local / "src").mkdir(exist_ok=True)
+          shutil.copy2(project / "renderer_options.h", local / "src/renderer_options.h")
+          shutil.copy2(project / "game_fixes.cpp", local / "src/game_fixes.cpp")
+          for ov in sorted(project.glob("overrides*.toml")):
+              shutil.copy2(ov, local / ov.name)
+          EOF
+
+      - name: Download ReXGlue 0.13.1 macOS SDK & MoltenVK 1.4.2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/upstream/local/rexglue-sdk" "$PWD/deps/moltenvk"
+
+          REX_ASSET=$(gh release view v0.13.1 -R rexglue/rexglue-sdk --json assets \
+            --jq '.assets[].name | select(test("mac|darwin|osx"; "i") and test("arm64|aarch64"; "i"))' | head -n 1)
+          echo "Downloading ReXGlue SDK: $REX_ASSET"
+          gh release download v0.13.1 -R rexglue/rexglue-sdk -p "$REX_ASSET" -D /tmp/rex-dl
+          FILE="/tmp/rex-dl/$REX_ASSET"
+          if [[ "$FILE" == *.zip ]]; then
+            unzip -q "$FILE" -d /tmp/rex-extract
+          else
+            mkdir -p /tmp/rex-extract
+            tar -xf "$FILE" -C /tmp/rex-extract
+          fi
+          REX_BIN=$(find /tmp/rex-extract -type f -name rexglue | head -n 1)
+          SDK_DIR=$(dirname "$(dirname "$REX_BIN")")
+          cp -R "$SDK_DIR"/. "$PWD/upstream/local/rexglue-sdk/"
+          chmod +x "$PWD/upstream/local/rexglue-sdk/bin/rexglue"
+
+          MVK_ASSET=$(gh release view v1.4.2 -R KhronosGroup/MoltenVK --json assets \
+            --jq '.assets[].name | select(test("MoltenVK.*\\.(tar|zip)"; "i"))' | head -n 1)
+          echo "Downloading MoltenVK: $MVK_ASSET"
+          gh release download v1.4.2 -R KhronosGroup/MoltenVK -p "$MVK_ASSET" -D /tmp/mvk-dl
+          MFILE="/tmp/mvk-dl/$MVK_ASSET"
+          if [[ "$MFILE" == *.zip ]]; then
+            unzip -q "$MFILE" -d "$PWD/deps/moltenvk"
+          else
+            tar -xf "$MFILE" -C "$PWD/deps/moltenvk"
+          fi
+          MVK_LIB=$(find "$PWD/deps/moltenvk" -path "*/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a" | head -n 1)
+          test -f "$MVK_LIB"
+          echo "MOLTENVK_IOS=$MVK_LIB" >> "$GITHUB_ENV"
+          echo "REXGLUE_SDK=$PWD/upstream/local/rexglue-sdk" >> "$GITHUB_ENV"
+
+      - name: Run ReXGlue codegen
+        run: |
+          set -euo pipefail
+          cd upstream/local
+          "$REXGLUE_SDK/bin/rexglue" codegen sleepingdogs_manifest.toml
+
+      - name: Clone & patch ReXGlue 0.13.1 source
+        run: |
+          set -euo pipefail
+          cd upstream
+          git clone --branch v0.13.1 --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git local/rexglue-source
+          for patch in runtime-patches/*.patch; do
+            echo "Applying $patch"
+            git -C local/rexglue-source apply "$PWD/$patch"
+          done
+
+      - name: Cache ReXGlue iOS runtime
+        id: cache-rexglue
+        uses: actions/cache@v4
+        with:
+          path: upstream/local/rexglue-source/out/ios-arm64
+          key: rexglue-ios-v0.13.1-${{ hashFiles('upstream/runtime-patches/*.patch') }}
+
+      - name: Build ReXGlue iOS runtime
+        if: steps.cache-rexglue.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd upstream
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S local/rexglue-source -B local/rexglue-source/out/build/ios-arm64 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$ios_sdk/usr/lib/libiconv.tbd" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"
+          cmake --build local/rexglue-source/out/build/ios-arm64 --parallel "$(sysctl -n hw.ncpu)" --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3
+          mkdir -p local/rexglue-source/out/ios-arm64
+          find local/rexglue-source/out/build/ios-arm64 -name "*.dylib" -exec cp -a {} local/rexglue-source/out/ios-arm64/ \;
+          ls -lh local/rexglue-source/out/ios-arm64
+
+      - name: Cache XeniOS Metal driver
+        id: cache-metal
+        uses: actions/cache@v4
+        with:
+          path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+          key: xenios-metal-0761cac-${{ hashFiles('upstream/metal-driver/**') }}
+
+      - name: Build XeniOS & Metal driver
+        if: steps.cache-metal.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone https://github.com/xenios-jp/XeniOS.git "$PWD/deps/XeniOS"
+          git -C "$PWD/deps/XeniOS" checkout 0761cac
+          git -C "$PWD/deps/XeniOS" submodule update --init --recursive
+
+          XS="$PWD/deps/XeniOS"
+          XB="$XS/ios-release-build"
+          cmake -S "$XS" -B "$XB" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          cmake --build "$XB" --parallel "$(sysctl -n hw.ncpu)" --target \
+            xenia-gpu xenia-ui-metal xenia-ui xenia-base
+
+          mkdir -p "$XB/obj/iOS"
+          if ! ls "$XB/obj/iOS/"*.a >/dev/null 2>&1; then
+            find "$XB" -name "*.a" -exec ln -sf {} "$XB/obj/iOS/" \;
+          fi
+
+          cd upstream
+          XENIOS_SOURCE="$XS" XENIOS_BUILD="$XB" REXGLUE_SDK="$REXGLUE_SDK" \
+            sh metal-driver/build-ios.sh
+
+      - name: Build SleepingDogsiOS app & package IPA
+        run: |
+          set -euo pipefail
+          cd upstream
+          cmake -S ios-app -B local/build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
+            -DREXGLUE_SDK="$REXGLUE_SDK" \
+            -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
+            -DSLEEPINGDOGS_METAL_DRIVER="$PWD/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+          cmake --build local/build-ios --parallel "$(sysctl -n hw.ncpu)"
+
+          APP=$(find local/build-ios -maxdepth 3 -name "*.app" -type d | head -n 1)
+          test -d "$APP"
+          mkdir -p "$GITHUB_WORKSPACE/out/Payload"
+          cp -R "$APP" "$GITHUB_WORKSPACE/out/Payload/"
+          cd "$GITHUB_WORKSPACE/out"
+          zip -r -y SleepingDogs-iOS.ipa Payload
+          ls -lh SleepingDogs-iOS.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SleepingDogs-iOS-ipa
+          path: out/SleepingDogs-iOS.ipa
+          retention-days: 14
