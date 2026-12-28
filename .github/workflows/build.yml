@@ -198,7 +198,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v2-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v3-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Build XeniOS & Metal driver
         if: steps.cache-metal.outputs.cache-hit != 'true'
@@ -206,29 +206,52 @@ jobs:
           set -euo pipefail
           XS="$PWD/deps/XeniOS"
           XB="$XS/ios-release-build"
+          HOST_BUILD="$XS/host-tools-build"
 
-          git clone https://github.com/xenios-jp/XeniOS.git "$XS"
-          git -C "$XS" fetch --all --tags || true
-          if git -C "$XS" cat-file -e 0761cac^{commit} 2>/dev/null; then
-            echo "Checking out pinned XeniOS commit 0761cac"
-            git -C "$XS" checkout 0761cac
-          else
-            echo "Commit 0761cac not in remote history; using default branch HEAD:"
-            git -C "$XS" rev-parse --short HEAD
-          fi
-          git -C "$XS" submodule update --init --recursive
+          git clone --depth 1 https://github.com/xenios-jp/XeniOS.git "$XS"
+          echo "XeniOS HEAD: $(git -C "$XS" rev-parse --short HEAD)"
+          git -C "$XS" submodule update --init --recursive --depth 1 --jobs 8 || \
+            git -C "$XS" submodule update --init --recursive --jobs 8
 
-          # Download pinned Slang shader compiler required by XeniOS CMake
+          # Download pinned Slang shader compiler if xb script exists
           if [ -f "$XS/xb" ]; then
             chmod +x "$XS/xb"
             (cd "$XS" && ./xb slang) || true
           fi
           SLANGC=$(find "$XS/.slang" -type f -name slangc 2>/dev/null | head -n 1 || true)
           CMAKE_EXTRA=()
+          HOST_CMAKE_EXTRA=()
           if [ -n "$SLANGC" ]; then
             echo "Found slangc: $SLANGC"
             export SLANGC_PATH="$SLANGC"
             CMAKE_EXTRA+=(-DSLANGC_PATH="$SLANGC")
+            HOST_CMAKE_EXTRA+=(-DSLANGC_PATH="$SLANGC")
+          fi
+
+          # Build native macOS host shader compiler required for iOS cross-compilation
+          if [ -f "$XS/cmake/ios/host_tools/CMakeLists.txt" ]; then
+            echo "Building native macOS host shader compiler via cmake/ios/host_tools..."
+            cmake -S "$XS/cmake/ios/host_tools" -B "$HOST_BUILD" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              "${HOST_CMAKE_EXTRA[@]}"
+            cmake --build "$HOST_BUILD" --parallel "$(sysctl -n hw.ncpu)"
+
+            HOST_COMPILER=$(find "$HOST_BUILD" -type f -perm +111 \
+              -not -path "*/CMakeFiles/*" -not -name "*.dylib" -not -name "*.a" -not -name "*.sh" -not -name "*.py" \
+              | grep -Ei 'shader' | head -n 1 || true)
+            if [ -z "$HOST_COMPILER" ]; then
+              HOST_COMPILER=$(find "$HOST_BUILD" -type f -perm +111 \
+                -not -path "*/CMakeFiles/*" -not -name "*.dylib" -not -name "*.a" -not -name "*.sh" -not -name "*.py" \
+                | grep -Ei 'compiler' | head -n 1 || true)
+            fi
+            if [ -z "$HOST_COMPILER" ]; then
+              HOST_COMPILER=$(find "$HOST_BUILD" -type f -perm +111 \
+                -not -path "*/CMakeFiles/*" -not -name "*.dylib" -not -name "*.a" -not -name "*.sh" -not -name "*.py" \
+                | head -n 1 || true)
+            fi
+            echo "Using XENIA_IOS_HOST_SHADER_COMPILER=$HOST_COMPILER"
+            test -x "$HOST_COMPILER"
+            CMAKE_EXTRA+=(-DXENIA_IOS_HOST_SHADER_COMPILER="$HOST_COMPILER")
           fi
 
           TOOLCHAIN=$(find "$XS/cmake" -maxdepth 3 -iname "*ios*toolchain*.cmake" 2>/dev/null | head -n 1 || true)
@@ -250,8 +273,18 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
 
-          cmake --build "$XB" --parallel "$(sysctl -n hw.ncpu)" --target \
-            xenia-gpu xenia-ui-metal xenia-ui xenia-base
+          # Ensure every static library linked by metal-driver/build-ios.sh is actually built
+          WANTED_LIBS="libxenia-gpu.a libxenia-ui-metal.a libxenia-ui.a libxenia-base.a libspirv2air.a libairbc.a libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a"
+          TARGETS=(xenia-gpu xenia-ui-metal xenia-ui xenia-base)
+          ALL_NINJA=$(ninja -C "$XB" -t targets all | cut -d: -f1)
+          for lib in $WANTED_LIBS; do
+            match=$(printf '%s\n' "$ALL_NINJA" | grep -E "(^|/)${lib}$" | head -n 1 || true)
+            if [ -n "$match" ]; then
+              TARGETS+=("$match")
+            fi
+          done
+          echo "Building XeniOS targets: ${TARGETS[*]}"
+          cmake --build "$XB" --parallel "$(sysctl -n hw.ncpu)" --target "${TARGETS[@]}"
 
           mkdir -p "$XB/obj/iOS"
           find "$XB" -name "*.a" -not -path "$XB/obj/iOS/*" -exec ln -sf {} "$XB/obj/iOS/" \;
@@ -266,7 +299,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v2-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v3-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Build SleepingDogsiOS app & package IPA
         run: |
