@@ -254,7 +254,7 @@ jobs:
             xenia-gpu xenia-ui-metal xenia-ui xenia-base
 
           mkdir -p "$XB/obj/iOS"
-          find "$XB" -name "*.a" -exec ln -sf {} "$XB/obj/iOS/" \;
+          find "$XB" -name "*.a" -not -path "$XB/obj/iOS/*" -exec ln -sf {} "$XB/obj/iOS/" \;
           ls -lh "$XB/obj/iOS"
 
           cd upstream
