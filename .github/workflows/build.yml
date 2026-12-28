@@ -11,6 +11,35 @@ on:
         description: "Unlock 30 FPS and cap at 60 FPS"
         type: boolean
         default: true
+      recomp_optimization:
+        description: "Recompiled CPU optimization (O2 = best balance, O3 = max unroll, O1 = fast CI)"
+        type: choice
+        default: "O2"
+        options:
+          - "O2"
+          - "O3"
+          - "O1"
+      enable_thinlto:
+        description: "ThinLTO for XeniOS Metal driver + ReXGlue runtime"
+        type: boolean
+        default: true
+      enable_cpu_thinlto:
+        description: "Cross-file ThinLTO across all 230 recompiled game CPU files"
+        type: boolean
+        default: true
+      pgo_mode:
+        description: "Full PGO (App CPU + Metal driver): off | generate | use"
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - "generate"
+          - "use"
+      extra_gpu_flags:
+        description: "Optional extra XeniOS Metal flags (leave empty for defaults)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -24,7 +53,7 @@ jobs:
       - name: Checkout private repo (with default.xex)
         uses: actions/checkout@v4
 
-      - name: Check Xcode, MetalToolchain & build tools
+      - name: Check Xcode, MetalToolchain, build tools & probe Apple Silicon -mcpu
         run: |
           set -euo pipefail
           echo "iOS SDK version: $(xcrun --sdk iphoneos --show-sdk-version)"
@@ -46,15 +75,67 @@ jobs:
             xcrun -sdk iphoneos metal --version
           fi
 
+          # Auto-detect highest Apple Silicon -mcpu supported by this Xcode's AppleClang
+          IOS_MCPU=""
+          for cpu in apple-a19 apple-a18 apple-a17 apple-a16 apple-a15; do
+            if printf 'int f(int x){return x+1;}\n' | \
+               xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=18.0 -mcpu="$cpu" -O2 -x c -c - -o /dev/null 2>/dev/null; then
+              IOS_MCPU="$cpu"
+              break
+            fi
+          done
+          if [ -n "$IOS_MCPU" ]; then
+            echo "Detected optimal iOS target CPU: $IOS_MCPU"
+            echo "IOS_MCPU=$IOS_MCPU" >> "$GITHUB_ENV"
+            echo "IOS_CPU_FLAG=-mcpu=$IOS_MCPU" >> "$GITHUB_ENV"
+          else
+            echo "Falling back to default arm64 target"
+            echo "IOS_MCPU=arm64" >> "$GITHUB_ENV"
+            echo "IOS_CPU_FLAG=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prepare PGO profile (if pgo_mode=use)
+        if: inputs.pgo_mode == 'use'
+        run: |
+          set -euo pipefail
+          PGO_WORK="$PWD/pgo-work"
+          mkdir -p "$PGO_WORK"
+          if [ -d pgo ]; then
+            cp -R pgo/. "$PGO_WORK/"
+          fi
+          find "$PGO_WORK" -maxdepth 3 -name "*.zip" -exec unzip -o -q {} -d "$PGO_WORK" \;
+          find "$PGO_WORK" -maxdepth 3 -name "*.gz" -exec gunzip -f {} \;
+
+          PROFDATA=$(find "$PGO_WORK" -type f -name "*.profdata" | head -n 1 || true)
+          if [ -z "$PROFDATA" ]; then
+            RAW_FILES=()
+            while IFS= read -r f; do
+              [ -n "$f" ] && RAW_FILES+=("$f")
+            done < <(find "$PGO_WORK" -type f -name "*.profraw" | sort)
+            if [ "${#RAW_FILES[@]}" -eq 0 ]; then
+              echo "::error::pgo_mode=use selected, but no .profraw/.profdata found in pgo/ directory!"
+              exit 1
+            fi
+            echo "Merging ${#RAW_FILES[@]} PGO .profraw file(s): ${RAW_FILES[*]}"
+            xcrun llvm-profdata merge -output="$PGO_WORK/merged.profdata" "${RAW_FILES[@]}"
+            PROFDATA="$PGO_WORK/merged.profdata"
+          fi
+          test -f "$PROFDATA"
+          ls -lh "$PROFDATA"
+          xcrun llvm-profdata show --topn=10 "$PROFDATA" || true
+          echo "PGO_PROFDATA=$PROFDATA" >> "$GITHUB_ENV"
+
       - name: Clone ibuhs/SleepingDogsiOS
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/ibuhs/SleepingDogsiOS.git upstream
 
-      - name: Apply Russian & 60 FPS patches
+      - name: Apply Russian, 60 FPS, extra GPU flags & PGO app helper
         env:
           ENABLE_RU: ${{ inputs.russian_language }}
           ENABLE_60: ${{ inputs.unlock_60fps }}
+          EXTRA_GPU: ${{ inputs.extra_gpu_flags }}
+          PGO_MODE: ${{ inputs.pgo_mode }}
         run: |
           python3 - << 'EOF'
           import os
@@ -69,21 +150,105 @@ jobs:
               p.write_text(s, encoding="utf-8")
               print("Patched ios-app/main.mm -> Russian language (12)")
 
+          extra_tokens = []
           if os.environ["ENABLE_60"] == "true":
+              extra_tokens.append("--guest_display_refresh_cap=false --framerate_limit=60")
+          user_gpu = os.environ.get("EXTRA_GPU", "").strip().replace('"', "")
+          if user_gpu:
+              extra_tokens.append(user_gpu)
+          if extra_tokens:
               p = Path("upstream/renderer_options.h")
               s = p.read_text(encoding="utf-8")
               needle = 'options += " --metal_prebuild_stored_pipelines=true";'
               assert needle in s, "Anchor not found in renderer_options.h"
+              joined = " ".join(extra_tokens)
               s = s.replace(
                   needle,
-                  'options += " --metal_prebuild_stored_pipelines=true --guest_display_refresh_cap=false --framerate_limit=60";',
+                  f'options += " --metal_prebuild_stored_pipelines=true {joined}";',
                   1,
               )
               p.write_text(s, encoding="utf-8")
-              print("Patched renderer_options.h -> 60 FPS cap")
+              print(f"Patched renderer_options.h -> {joined}")
+
+          if os.environ["PGO_MODE"] == "generate":
+              helper = Path("upstream/ios-app/pgo_ios_helper.mm")
+              helper.write_text(r'''#import <CoreFoundation/CoreFoundation.h>
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+
+          extern "C" {
+          void __llvm_profile_set_filename(const char* name);
+          int __llvm_profile_write_file(void);
+          }
+
+          static NSString* AppPgoProfilePath(void) {
+            NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES);
+            if (dirs.count == 0) return nil;
+            NSString* pgoDir = [dirs[0] stringByAppendingPathComponent:@"pgo"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:pgoDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            return [pgoDir stringByAppendingPathComponent:@"app.profraw"];
+          }
+
+          static void FlushAppPgoProfile(const char* reason) {
+            static CFAbsoluteTime lastFlush = 0.0;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - lastFlush < 1.5) return;
+            lastFlush = now;
+            @autoreleasepool {
+              NSString* path = AppPgoProfilePath();
+              if (!path) return;
+              __llvm_profile_set_filename([path UTF8String]);
+              int rc = __llvm_profile_write_file();
+              NSLog(@"[PGO-APP] Flushed (%s) -> %@ (rc=%d)", reason, path, rc);
+            }
+          }
+
+          __attribute__((constructor))
+          static void InitAppPgoFlush(void) {
+            @autoreleasepool {
+              NSString* path = AppPgoProfilePath();
+              if (path) {
+                __llvm_profile_set_filename([path UTF8String]);
+              }
+              NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+              [nc addObserverForName:UIApplicationWillResignActiveNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushAppPgoProfile("resign-active");
+                          }];
+              [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushAppPgoProfile("enter-background");
+                          }];
+              [nc addObserverForName:UIApplicationWillTerminateNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushAppPgoProfile("terminate");
+                          }];
+            }
+          }
+          ''', encoding="utf-8")
+              cm = Path("upstream/ios-app/CMakeLists.txt")
+              cs = cm.read_text(encoding="utf-8")
+              anchor = "add_executable(sleepingdogs MACOSX_BUNDLE main.mm"
+              assert anchor in cs, "Anchor not found in ios-app/CMakeLists.txt"
+              cs = cs.replace(anchor, "add_executable(sleepingdogs MACOSX_BUNDLE pgo_ios_helper.mm main.mm", 1)
+              cm.write_text(cs, encoding="utf-8")
+              print("Injected ios-app/pgo_ios_helper.mm -> writes Documents/pgo/app.profraw")
           EOF
 
-      - name: Verify default.xex & stage local/
+      - name: Verify default.xex, stage local/ & optional shader-store
         run: |
           python3 - << 'EOF'
           import hashlib, json, shutil
@@ -117,6 +282,17 @@ jobs:
           shutil.copy2(project / "game_fixes.cpp", local / "src/game_fixes.cpp")
           for ov in sorted(project.glob("overrides*.toml")):
               shutil.copy2(ov, local / ov.name)
+
+          # Optional: if recorded *.xsh / *.xpso files exist in repo/shader-store/, bundle them
+          shader_src = Path("shader-store")
+          if shader_src.is_dir():
+              files = list(shader_src.glob("*.xsh")) + list(shader_src.glob("*.xpso"))
+              if files:
+                  dst = local / "shader-store"
+                  dst.mkdir(parents=True, exist_ok=True)
+                  for f in files:
+                      shutil.copy2(f, dst / f.name)
+                  print(f"Staged {len(files)} shader-store files into local/shader-store")
           EOF
 
       - name: Download ReXGlue 0.13.1 macOS SDK & MoltenVK 1.4.2
@@ -179,19 +355,34 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: upstream/local/rexglue-source/out/ios-arm64
-          key: rexglue-ios-v0.13.1-${{ hashFiles('upstream/runtime-patches/*.patch') }}
+          key: rexglue-ios-v0.13.1-max2-${{ env.IOS_MCPU }}-lto-${{ inputs.enable_thinlto }}-${{ hashFiles('upstream/runtime-patches/*.patch') }}
 
-      - name: Build ReXGlue iOS runtime
+      - name: Build ReXGlue iOS runtime (CPU-tuned O3 + IEEE-safe FP + ThinLTO)
         if: steps.cache-rexglue.outputs.cache-hit != 'true'
+        env:
+          ENABLE_LTO: ${{ inputs.enable_thinlto }}
         run: |
           set -euo pipefail
           cd upstream
           ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          LTO_C=""
+          LTO_LD=""
+          if [ "$ENABLE_LTO" = "true" ]; then
+            mkdir -p "$PWD/local/rexglue-source/out/lto-cache"
+            LTO_C="-flto=thin"
+            LTO_LD="-flto=thin -Wl,-cache_path_lto,$PWD/local/rexglue-source/out/lto-cache"
+          fi
+          OPT_FLAGS="-O3 -DNDEBUG -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fmerge-all-constants ${IOS_CPU_FLAG} ${LTO_C}"
           cmake -S local/rexglue-source -B local/rexglue-source/out/build/ios-arm64 -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
             -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DCMAKE_C_FLAGS_RELEASE="$OPT_FLAGS" \
+            -DCMAKE_CXX_FLAGS_RELEASE="$OPT_FLAGS -fvisibility-inlines-hidden" \
+            -DCMAKE_OBJC_FLAGS_RELEASE="$OPT_FLAGS" \
+            -DCMAKE_OBJCXX_FLAGS_RELEASE="$OPT_FLAGS -fvisibility-inlines-hidden" \
+            -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="$LTO_LD" \
             -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$ios_sdk/usr/lib/libiconv.tbd" \
             -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"
           cmake --build local/rexglue-source/out/build/ios-arm64 --parallel "$(sysctl -n hw.ncpu)" --target \
@@ -206,7 +397,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: upstream/local/rexglue-source/out/ios-arm64
-          key: rexglue-ios-v0.13.1-${{ hashFiles('upstream/runtime-patches/*.patch') }}
+          key: rexglue-ios-v0.13.1-max2-${{ env.IOS_MCPU }}-lto-${{ inputs.enable_thinlto }}-${{ hashFiles('upstream/runtime-patches/*.patch') }}
 
       - name: Verify ReXGlue iOS dylibs
         run: |
@@ -223,7 +414,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v6-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v9-${{ env.IOS_MCPU }}-lto-${{ inputs.enable_thinlto }}-pgo-${{ inputs.pgo_mode }}-${{ inputs.pgo_mode == 'use' && hashFiles('pgo/**') || 'none' }}-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Clone XeniOS & prepare dependencies
         if: steps.cache-metal.outputs.cache-hit != 'true'
@@ -236,6 +427,13 @@ jobs:
           XSHA="$(git -C "$XS" rev-parse --short HEAD)"
           echo "XeniOS HEAD: $XSHA"
           echo "XENIOS_SHA=$XSHA" >> "$GITHUB_ENV"
+
+          # Log available Metal/GPU/upscaler CVARs in this XeniOS revision for easy tuning later
+          echo "=== Available XeniOS Metal / Upscaler CVARs ==="
+          grep -rnE "DEFINE_(bool|int32|uint32|double|string)\(" \
+            "$XS/src/xenia/gpu/gpu_flags.cc" \
+            "$XS/src/xenia/gpu/metal" \
+            "$XS/src/xenia/ui/metal" 2>/dev/null | head -n 80 || true
 
           # Fast parallel shallow submodule init, skipping Windows-only and StikJIT submodules
           SUBS=$(grep -oE 'path = .+' "$XS/.gitmodules" | sed 's/path = //' \
@@ -297,8 +495,11 @@ jobs:
           path: deps/host-tool
           key: xenios-shader-cc-${{ env.XENIOS_SHA }}
 
-      - name: Build XeniOS iOS libs & Metal driver
+      - name: Build XeniOS iOS libs & Metal driver (TBDR native + CPU-tuned + ThinLTO + PGO)
         if: steps.cache-metal.outputs.cache-hit != 'true'
+        env:
+          ENABLE_LTO: ${{ inputs.enable_thinlto }}
+          PGO_MODE: ${{ inputs.pgo_mode }}
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
@@ -307,7 +508,25 @@ jobs:
           HOST_COMPILER="$PWD/deps/host-tool/xenia-shader-cc"
           test -x "$HOST_COMPILER"
 
+          EFF_LTO="$ENABLE_LTO"
+          PGO_C=""
+          if [ "$PGO_MODE" = "generate" ]; then
+            echo "Metal driver PGO = GENERATE (records Documents/pgo/metal.profraw)"
+            EFF_LTO="false"
+            PGO_C="-fprofile-instr-generate"
+          elif [ "$PGO_MODE" = "use" ]; then
+            echo "Metal driver PGO = USE (applying $PGO_PROFDATA)"
+            PGO_C="-fprofile-instr-use=${PGO_PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+          fi
+
+          LTO_CMAKE="OFF"
+          if [ "$EFF_LTO" = "true" ]; then
+            LTO_CMAKE="ON"
+          fi
+          CPU_OPT="${IOS_CPU_FLAG} -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fmerge-all-constants ${PGO_C}"
+
           # Step 1: Configure & build XeniOS iOS static libraries
+          # XENIA_ENABLE_GPU_TRACE=OFF disables GPU Lab trace hooks (faster + fixes TraceWriter link)
           cmake -S "$XS" -B "$XB" -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
@@ -315,8 +534,13 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$CPU_OPT" \
+            -DCMAKE_CXX_FLAGS="$CPU_OPT -fvisibility-inlines-hidden" \
+            -DCMAKE_OBJC_FLAGS="$CPU_OPT" \
+            -DCMAKE_OBJCXX_FLAGS="$CPU_OPT -fvisibility-inlines-hidden" \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
-            -DXENIA_ENABLE_LTO=OFF \
+            -DXENIA_ENABLE_LTO="$LTO_CMAKE" \
+            -DXENIA_ENABLE_GPU_TRACE=OFF \
             -DXENIA_BUILD_TESTS=OFF \
             -DXENIA_BUILD_MISC=OFF \
             -DXENIA_BUILD_IOS_TRACE_APP=OFF \
@@ -334,23 +558,25 @@ jobs:
               TARGETS+=("$match")
             fi
           done
-          echo "Building XeniOS iOS targets: ${TARGETS[*]}"
+          echo "Building XeniOS iOS targets (LTO=$LTO_CMAKE, PGO=$PGO_MODE, CPU=$IOS_MCPU): ${TARGETS[*]}"
           cmake --build "$XB" --parallel "$NCPU" --target "${TARGETS[@]}"
 
-          mkdir -p "$XB/obj/iOS"
+          mkdir -p "$XB/obj/iOS" "$XB/lto-cache"
           find "$XB" -name "*.a" -not -path "$XB/obj/iOS/*" -exec ln -sf {} "$XB/obj/iOS/" \;
           for lib in libxenia-ui-metal.a libxenia-ui.a libxenia-base.a libspirv2air.a libairbc.a \
                      libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a; do
             test -e "$XB/obj/iOS/$lib" || { echo "Missing required XeniOS archive: $XB/obj/iOS/$lib"; ls -la "$XB/obj/iOS"; exit 1; }
           done
 
-          # Step 2: Patch SleepingDogsiOS metal-driver <-> XeniOS HEAD API drift cleanly
-          python3 - "$XS" "$PWD/upstream" << 'EOF'
+          # Step 2: Patch SleepingDogsiOS metal-driver <-> XeniOS HEAD API drift + ThinLTO + PGO
+          python3 - "$XS" "$PWD/upstream" "$EFF_LTO" "$PGO_MODE" << 'EOF'
           import re, sys
           from pathlib import Path
 
           xs = Path(sys.argv[1]).resolve()
           up = Path(sys.argv[2]).resolve()
+          use_lto = sys.argv[3] == "true"
+          pgo_mode = sys.argv[4]
 
           # 2a) Add KernelState::title_id() to metal-driver/shim so metal_command_processor.cc compiles
           shim_dir = up / "metal-driver" / "shim"
@@ -381,7 +607,6 @@ jobs:
           mca = xs / "src/xenia/gpu/metal/metal_compile_activity.h"
           assert mca.is_file(), f"Missing {mca}"
           h = mca.read_text(encoding="utf-8")
-          print(f"=== XeniOS metal_compile_activity.h ===\n{h}\n===", flush=True)
 
           if "SampleCompileActivity" not in h:
               no_c = re.sub(r"/\*[\s\S]*?\*/", "", h)
@@ -399,7 +624,6 @@ jobs:
               body = no_c[m_st.end():pos - 1]
               outside = no_c[:m_st.start()] + no_c[pos:]
 
-              # Extract top-level member statements from struct CompileActivity (ignoring inline method bodies)
               stmts, cur = [], []
               bdepth, pdepth = 0, 0
               for ch in body:
@@ -457,7 +681,6 @@ jobs:
                       fields.append((ftype, fname, False))
 
               assert fields, f"No fields parsed from struct CompileActivity:\n{body}"
-              print("Parsed CompileActivity fields:", fields, flush=True)
 
               accessor_code = None
               for m in re.finditer(r"(?:const\s+)?CompileActivity\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", outside):
@@ -479,7 +702,6 @@ jobs:
                       accessor_code = f"  const auto& src = {m.group(1)};"
                       break
               if not accessor_code:
-                  print("No global CompileActivity accessor in header; using empty fallback.", flush=True)
                   accessor_code = "  static const CompileActivity kFallback{};\n  const auto& src = kFallback;"
 
               struct_lines = [f"  {t} {n}{{}};" for t, n, _ in fields]
@@ -507,22 +729,114 @@ jobs:
               else:
                   h = h + "\n" + compat_block
               mca.write_text(h, encoding="utf-8")
-              print("=== Injected CompileActivitySample shim ===\n" + compat_block, flush=True)
+              print("Injected CompileActivitySample shim into metal_compile_activity.h", flush=True)
 
-          # 2c) Make recompile.py fail non-zero if any source fails
+          # 2c) Patch recompile.py: fail non-zero on errors, keep -flto=thin when LTO enabled
           rec = up / "metal-driver" / "recompile.py"
           rs = rec.read_text(encoding="utf-8")
+          if use_lto:
+              rs = rs.replace('if a in ("-MD", "-c", "-g") or a.startswith("-flto"): continue',
+                              'if a in ("-MD", "-c", "-g"): continue')
           if "sys.exit(1 if failed else 0)" not in rs:
-              rec.write_text(rs.rstrip() + "\nsys.exit(1 if failed else 0)\n", encoding="utf-8")
+              rs = rs.rstrip() + "\nsys.exit(1 if failed else 0)\n"
+          rec.write_text(rs, encoding="utf-8")
 
-          # 2d) Patch build-ios.sh: show full recompile.py output & link optional libmbedtls/libboost_context
+          # 2d) If PGO generate mode, create Metal driver PGO background-flush helper
+          if pgo_mode == "generate":
+              mhelper = up / "metal-driver" / "pgo_metal_helper.mm"
+              mhelper.write_text(r'''#import <CoreFoundation/CoreFoundation.h>
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+
+          extern "C" {
+          void __llvm_profile_set_filename(const char* name);
+          int __llvm_profile_write_file(void);
+          }
+
+          static NSString* MetalPgoProfilePath(void) {
+            NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES);
+            if (dirs.count == 0) return nil;
+            NSString* pgoDir = [dirs[0] stringByAppendingPathComponent:@"pgo"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:pgoDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            return [pgoDir stringByAppendingPathComponent:@"metal.profraw"];
+          }
+
+          static void FlushMetalDriverPgoProfile(const char* reason) {
+            static CFAbsoluteTime lastFlush = 0.0;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - lastFlush < 1.5) return;
+            lastFlush = now;
+            @autoreleasepool {
+              NSString* path = MetalPgoProfilePath();
+              if (!path) return;
+              __llvm_profile_set_filename([path UTF8String]);
+              int rc = __llvm_profile_write_file();
+              NSLog(@"[PGO-METAL] Flushed (%s) -> %@ (rc=%d)", reason, path, rc);
+            }
+          }
+
+          __attribute__((constructor))
+          static void InitMetalDriverPgoFlush(void) {
+            @autoreleasepool {
+              NSString* path = MetalPgoProfilePath();
+              if (path) {
+                __llvm_profile_set_filename([path UTF8String]);
+              }
+              NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+              [nc addObserverForName:UIApplicationWillResignActiveNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushMetalDriverPgoProfile("resign-active");
+                          }];
+              [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushMetalDriverPgoProfile("enter-background");
+                          }];
+              [nc addObserverForName:UIApplicationWillTerminateNotification
+                              object:nil
+                               queue:nil
+                          usingBlock:^(NSNotification* _Nonnull note) {
+                            (void)note;
+                            FlushMetalDriverPgoProfile("terminate");
+                          }];
+            }
+          }
+          ''', encoding="utf-8")
+              print("Created metal-driver/pgo_metal_helper.mm -> writes Documents/pgo/metal.profraw", flush=True)
+
+          # 2e) Patch build-ios.sh: strip C++-only flag from C compile, ThinLTO/PGO link, TraceWriter safety net
           bs = up / "metal-driver" / "build-ios.sh"
           bs_text = bs.read_text(encoding="utf-8").replace(" | tail -3", "")
-          extra_libs_snip = (
-              'EXTRA_LIBS=""\n'
-              'for optlib in libmbedtls.a libboost_context.a libzstd.a; do\n'
-              '  if [ -e "$LIB/$optlib" ]; then EXTRA_LIBS="$EXTRA_LIBS $LIB/$optlib"; fi\n'
-              'done\n'
+          bs_text = bs_text.replace(
+              "sed 's/-std=gnu++20//'",
+              "sed 's/-std=gnu++20//g; s/-fvisibility-inlines-hidden//g'",
+          )
+          pgo_compile_snip = ""
+          if pgo_mode == "generate":
+              pgo_compile_snip = (
+                  'eval /usr/bin/c++ -x objective-c++ -fblocks $FLAGS -Wno-error '
+                  '-c $D/pgo_metal_helper.mm -o $OBJ/pgo_metal_helper.o\n'
+              )
+          pre_link_snip = (
+              pgo_compile_snip
+              + 'if xcrun nm -u $OBJ/*.o 2>/dev/null | grep -q "TraceWriter"; then\n'
+              + '  echo "TraceWriter symbols still referenced; adding trace_writer.cc.o..."\n'
+              + '  eval /usr/bin/c++ -I$D/shim $FLAGS -c $XS/src/xenia/gpu/trace_writer.cc -o $OBJ/xenia-gpu__trace_writer.cc.o \\\n'
+              + '    || cp "$XB/src/xenia/gpu/CMakeFiles/xenia-gpu.dir/trace_writer.cc.o" "$OBJ/xenia-gpu__trace_writer.cc.o"\n'
+              + 'fi\n'
+              + 'EXTRA_LIBS=""\n'
+              + 'for optlib in libmbedtls.a libboost_context.a libzstd.a; do\n'
+              + '  if [ -e "$LIB/$optlib" ]; then EXTRA_LIBS="$EXTRA_LIBS $LIB/$optlib"; fi\n'
+              + 'done\n'
           )
           if "EXTRA_LIBS" not in bs_text:
               bs_text = bs_text.replace(
@@ -530,9 +844,21 @@ jobs:
                   "  $LIB/libglslang-spirv.a $LIB/libfmt.a $LIB/libsnappy.a $LIB/libxxhash.a $LIB/libzlib-ng.a $EXTRA_LIBS \\",
                   1,
               )
-              bs_text = bs_text.replace("SYSROOT=", extra_libs_snip + "SYSROOT=", 1)
+              bs_text = bs_text.replace("SYSROOT=", pre_link_snip + "SYSROOT=", 1)
+
+          dyn_extra = []
+          if use_lto:
+              dyn_extra.append("-flto=thin -Wl,-cache_path_lto,$XB/lto-cache")
+          if pgo_mode == "generate":
+              dyn_extra.append("-fprofile-instr-generate")
+          if dyn_extra:
+              bs_text = bs_text.replace(
+                  "/usr/bin/c++ -dynamiclib -arch arm64",
+                  f"/usr/bin/c++ -dynamiclib {' '.join(dyn_extra)} -arch arm64",
+                  1,
+              )
           bs.write_text(bs_text, encoding="utf-8")
-          print("Patched recompile.py & build-ios.sh cleanly.", flush=True)
+          print(f"Patched recompile.py & build-ios.sh cleanly (ThinLTO={use_lto}, PGO={pgo_mode}).", flush=True)
           EOF
 
           # Step 3: Build librexgpu-xenos-metal.dylib
@@ -547,17 +873,55 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v6-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v9-${{ env.IOS_MCPU }}-lto-${{ inputs.enable_thinlto }}-pgo-${{ inputs.pgo_mode }}-${{ inputs.pgo_mode == 'use' && hashFiles('pgo/**') || 'none' }}-${{ hashFiles('upstream/metal-driver/**') }}
 
-      - name: Build SleepingDogsiOS app & package IPA
+      - name: Build SleepingDogsiOS app (CPU-tuned + ThinLTO + Full PGO), strip & package IPA
+        env:
+          RECOMP_OPT: ${{ inputs.recomp_optimization }}
+          ENABLE_CPU_LTO: ${{ inputs.enable_cpu_thinlto }}
+          PGO_MODE: ${{ inputs.pgo_mode }}
         run: |
           set -euo pipefail
           cd upstream
+          LTO_C=""
+          LTO_LD=""
+          PGO_C=""
+          PGO_LD=""
+          EFF_RECOMP_OPT="$RECOMP_OPT"
+
+          if [ "$PGO_MODE" = "generate" ]; then
+            echo "PGO mode = GENERATE (records Documents/pgo/app.profraw + Documents/pgo/metal.profraw)"
+            EFF_RECOMP_OPT="O1"
+            PGO_C="-fprofile-instr-generate"
+            PGO_LD="-fprofile-instr-generate"
+          else
+            if [ "$ENABLE_CPU_LTO" = "true" ]; then
+              mkdir -p "$PWD/local/build-ios/lto-cache"
+              LTO_C="-flto=thin"
+              LTO_LD="-flto=thin -Wl,-cache_path_lto,$PWD/local/build-ios/lto-cache"
+            fi
+            if [ "$PGO_MODE" = "use" ]; then
+              echo "PGO mode = USE (applying $PGO_PROFDATA)"
+              PGO_C="-fprofile-instr-use=${PGO_PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
+          fi
+
+          APP_C_OPT="-O3 -DNDEBUG -fomit-frame-pointer -fno-math-errno -fno-trapping-math -fmerge-all-constants ${IOS_CPU_FLAG} ${LTO_C} ${PGO_C}"
+          APP_CXX_OPT="${APP_C_OPT} -fvisibility-inlines-hidden"
+          APP_LD_OPT="${LTO_LD} ${PGO_LD}"
+
           cmake -S ios-app -B local/build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_RECOMP_OPTIMIZATION="$EFF_RECOMP_OPT" \
+            -DCMAKE_C_FLAGS_RELEASE="$APP_C_OPT" \
+            -DCMAKE_CXX_FLAGS_RELEASE="$APP_CXX_OPT" \
+            -DCMAKE_OBJC_FLAGS_RELEASE="$APP_C_OPT" \
+            -DCMAKE_OBJCXX_FLAGS_RELEASE="$APP_CXX_OPT" \
+            -DCMAKE_EXE_LINKER_FLAGS_RELEASE="$APP_LD_OPT" \
+            -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="$APP_LD_OPT" \
             -DREXGLUE_SDK="$REXGLUE_SDK" \
             -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
             -DSLEEPINGDOGS_METAL_DRIVER="$PWD/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
@@ -566,17 +930,49 @@ jobs:
           APP=$(find local/build-ios -maxdepth 3 -name "*.app" -type d | head -n 1)
           test -d "$APP"
           test -f "$APP/Frameworks/librexgpu-xenos-metal.dylib"
+
+          # Strip DWARF debug and local symbols (skip in PGO generate mode to keep profile sections intact)
+          if [ "$PGO_MODE" != "generate" ]; then
+            echo "=== Before strip ==="
+            du -sh "$APP"
+            BIN_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist" 2>/dev/null || echo "sleepingdogs")
+            if [ -f "$APP/$BIN_NAME" ]; then
+              xcrun strip -S -x "$APP/$BIN_NAME" || true
+            fi
+            for dylib in "$APP"/Frameworks/*.dylib; do
+              xcrun strip -S -x "$dylib" || true
+            done
+            echo "=== After strip ==="
+            du -sh "$APP"
+          fi
           ls -lh "$APP/Frameworks"
+
+          # Enable native iOS Game Mode & unlocked ProMotion frame pacing in bundled Info.plist
+          PLIST="$APP/Info.plist"
+          if [ -f "$PLIST" ]; then
+            for key in LSSupportsGameMode GCSupportsGameMode CADisableMinimumFrameDurationOnPhone; do
+              /usr/libexec/PlistBuddy -c "Set :${key} true" "$PLIST" 2>/dev/null \
+                || /usr/libexec/PlistBuddy -c "Add :${key} bool true" "$PLIST"
+            done
+            plutil -lint "$PLIST"
+          fi
+
+          IPA_NAME="SleepingDogs-iOS.ipa"
+          if [ "$PGO_MODE" = "generate" ]; then
+            IPA_NAME="SleepingDogs-iOS-PGO-Record.ipa"
+          elif [ "$PGO_MODE" = "use" ]; then
+            IPA_NAME="SleepingDogs-iOS-PGO-Max.ipa"
+          fi
 
           mkdir -p "$GITHUB_WORKSPACE/out/Payload"
           cp -R "$APP" "$GITHUB_WORKSPACE/out/Payload/"
           cd "$GITHUB_WORKSPACE/out"
-          zip -r -y SleepingDogs-iOS.ipa Payload
-          ls -lh SleepingDogs-iOS.ipa
+          zip -r -y "$IPA_NAME" Payload
+          ls -lh "$IPA_NAME"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SleepingDogs-iOS-ipa
-          path: out/SleepingDogs-iOS.ipa
+          name: SleepingDogs-iOS-ipa-${{ inputs.pgo_mode }}
+          path: out/*.ipa
           retention-days: 14
