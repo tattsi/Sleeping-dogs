@@ -223,19 +223,19 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v5-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v6-${{ hashFiles('upstream/metal-driver/**') }}
 
-      - name: Build XeniOS & Metal driver
+      - name: Clone XeniOS & prepare dependencies
         if: steps.cache-metal.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
           XS="$PWD/deps/XeniOS"
-          XB="$XS/ios-release-build"
-          HOST_BUILD="$XS/build-host"
 
           git clone --depth 1 https://github.com/xenios-jp/XeniOS.git "$XS"
-          echo "XeniOS HEAD: $(git -C "$XS" rev-parse --short HEAD)"
+          XSHA="$(git -C "$XS" rev-parse --short HEAD)"
+          echo "XeniOS HEAD: $XSHA"
+          echo "XENIOS_SHA=$XSHA" >> "$GITHUB_ENV"
 
           # Fast parallel shallow submodule init, skipping Windows-only and StikJIT submodules
           SUBS=$(grep -oE 'path = .+' "$XS/.gitmodules" | sed 's/path = //' \
@@ -257,9 +257,25 @@ jobs:
           if [ -z "$(ls -A "$XS/build/data_repos/xenia-manager-database/data/game-compatibility" 2>/dev/null)" ]; then
             echo '{}' > "$XS/build/data_repos/xenia-manager-database/data/game-compatibility/dummy.json"
           fi
-          ls -la "$XS/build/data_repos/game-patches"
 
-          # Step 1: Build native macOS xenia-shader-cc (exact recipe from XeniOS apple-publish.yml)
+      - name: Restore native xenia-shader-cc cache
+        id: cache-shader-cc
+        if: steps.cache-metal.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: deps/host-tool
+          key: xenios-shader-cc-${{ env.XENIOS_SHA }}
+          restore-keys: |
+            xenios-shader-cc-
+
+      - name: Build native macOS xenia-shader-cc
+        if: steps.cache-metal.outputs.cache-hit != 'true' && steps.cache-shader-cc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu)"
+          XS="$PWD/deps/XeniOS"
+          HOST_BUILD="$XS/build-host"
+
           cmake -S "$XS" -B "$HOST_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DXENIA_ENABLE_LTO=OFF \
@@ -267,11 +283,31 @@ jobs:
             -DXENIA_BUILD_MISC=OFF
           cmake --build "$HOST_BUILD" --parallel "$NCPU" --target xenia-shader-cc
 
-          HOST_COMPILER=$(find "$HOST_BUILD" -type f -name xenia-shader-cc -perm -u+x -print -quit)
-          test -x "$HOST_COMPILER"
-          echo "Built native macOS shader compiler: $HOST_COMPILER"
+          BUILT=$(find "$HOST_BUILD" -type f -name xenia-shader-cc -perm -u+x -print -quit)
+          test -x "$BUILT"
+          mkdir -p "$PWD/deps/host-tool"
+          cp "$BUILT" "$PWD/deps/host-tool/xenia-shader-cc"
+          chmod +x "$PWD/deps/host-tool/xenia-shader-cc"
+          ls -lh "$PWD/deps/host-tool/xenia-shader-cc"
 
-          # Step 2: Configure & build XeniOS iOS static libraries (LTO off for fast clean .a linking)
+      - name: Save native xenia-shader-cc cache immediately
+        if: steps.cache-metal.outputs.cache-hit != 'true' && steps.cache-shader-cc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps/host-tool
+          key: xenios-shader-cc-${{ env.XENIOS_SHA }}
+
+      - name: Build XeniOS iOS libs & Metal driver
+        if: steps.cache-metal.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu)"
+          XS="$PWD/deps/XeniOS"
+          XB="$XS/ios-release-build"
+          HOST_COMPILER="$PWD/deps/host-tool/xenia-shader-cc"
+          test -x "$HOST_COMPILER"
+
+          # Step 1: Configure & build XeniOS iOS static libraries
           cmake -S "$XS" -B "$XB" -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
@@ -288,11 +324,11 @@ jobs:
             -DXENIA_IOS_CRASH_REPORTER=OFF \
             -DXENIA_IOS_HOST_SHADER_COMPILER="$HOST_COMPILER"
 
-          # Build xenia-gpu + xenia-gpu-metal (needed by recompile.py + generated shaders) and UI/base libs
           TARGETS=(xenia-gpu xenia-gpu-metal xenia-ui-metal xenia-ui xenia-base)
           ALL_NINJA=$(ninja -C "$XB" -t targets all | cut -d: -f1)
           for lib in libxenia-ui-metal.a libxenia-ui.a libxenia-base.a libspirv2air.a libairbc.a \
-                     libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a; do
+                     libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a \
+                     libmbedtls.a libboost_context.a; do
             match=$(printf '%s\n' "$ALL_NINJA" | grep -E "(^|/)${lib}$" | head -n 1 || true)
             if [ -n "$match" ]; then
               TARGETS+=("$match")
@@ -308,9 +344,198 @@ jobs:
             test -e "$XB/obj/iOS/$lib" || { echo "Missing required XeniOS archive: $XB/obj/iOS/$lib"; ls -la "$XB/obj/iOS"; exit 1; }
           done
 
-          # Step 3: Build librexgpu-xenos-metal.dylib via SleepingDogsiOS/metal-driver/build-ios.sh
-          # Remove '| tail -3' so any recompile.py error is visible in full
-          sed -i '' 's/| tail -3//' upstream/metal-driver/build-ios.sh
+          # Step 2: Patch SleepingDogsiOS metal-driver <-> XeniOS HEAD API drift cleanly
+          python3 - "$XS" "$PWD/upstream" << 'EOF'
+          import re, sys
+          from pathlib import Path
+
+          xs = Path(sys.argv[1]).resolve()
+          up = Path(sys.argv[2]).resolve()
+
+          # 2a) Add KernelState::title_id() to metal-driver/shim so metal_command_processor.cc compiles
+          shim_dir = up / "metal-driver" / "shim"
+          ks_files = [p for p in shim_dir.rglob("*.h") if "kernel_state" in p.name.lower()]
+          assert ks_files, f"kernel_state.h not found in {shim_dir}"
+          for ks in ks_files:
+              s = ks.read_text(encoding="utf-8")
+              if "title_id(" not in s:
+                  if "<cstdint>" not in s and "<stdint.h>" not in s:
+                      if "#pragma once" in s:
+                          s = s.replace("#pragma once", "#pragma once\n#include <cstdint>", 1)
+                      else:
+                          s = "#include <cstdint>\n" + s
+                  ret_expr = "title_id_" if re.search(r"\btitle_id_\b", s) else "0x53510811u"
+                  m_pub = re.search(r"((?:class|struct)\s+KernelState\b[^{]*\{[\s\S]*?public\s*:)", s)
+                  if m_pub:
+                      idx = m_pub.end()
+                      s = s[:idx] + f"\n  uint32_t title_id() const {{ return {ret_expr}; }}" + s[idx:]
+                  else:
+                      m_cls = re.search(r"((?:class|struct)\s+KernelState\b[^{]*\{)", s)
+                      assert m_cls, f"Could not find KernelState in {ks}"
+                      idx = m_cls.end()
+                      s = s[:idx] + f"\n public:\n  uint32_t title_id() const {{ return {ret_expr}; }}" + s[idx:]
+                  ks.write_text(s, encoding="utf-8")
+                  print(f"Patched {ks.relative_to(up)} -> title_id() returning {ret_expr}", flush=True)
+
+          # 2b) Provide CompileActivitySample & SampleCompileActivity() compat shim in metal_compile_activity.h
+          mca = xs / "src/xenia/gpu/metal/metal_compile_activity.h"
+          assert mca.is_file(), f"Missing {mca}"
+          h = mca.read_text(encoding="utf-8")
+          print(f"=== XeniOS metal_compile_activity.h ===\n{h}\n===", flush=True)
+
+          if "SampleCompileActivity" not in h:
+              no_c = re.sub(r"/\*[\s\S]*?\*/", "", h)
+              no_c = re.sub(r"//[^\n]*", "", no_c)
+
+              m_st = re.search(r"\bstruct\s+CompileActivity\s*\{", no_c)
+              assert m_st, "Could not locate struct CompileActivity in metal_compile_activity.h"
+              depth, pos = 1, m_st.end()
+              while pos < len(no_c) and depth > 0:
+                  if no_c[pos] == "{":
+                      depth += 1
+                  elif no_c[pos] == "}":
+                      depth -= 1
+                  pos += 1
+              body = no_c[m_st.end():pos - 1]
+              outside = no_c[:m_st.start()] + no_c[pos:]
+
+              # Extract top-level member statements from struct CompileActivity (ignoring inline method bodies)
+              stmts, cur = [], []
+              bdepth, pdepth = 0, 0
+              for ch in body:
+                  if ch == "(":
+                      pdepth += 1
+                      cur.append(ch)
+                  elif ch == ")":
+                      pdepth = max(0, pdepth - 1)
+                      cur.append(ch)
+                  elif ch == "{":
+                      bdepth += 1
+                      cur.append(ch)
+                  elif ch == "}":
+                      bdepth = max(0, bdepth - 1)
+                      cur.append(ch)
+                      if bdepth == 0 and pdepth == 0 and "(" in "".join(cur):
+                          cur = []
+                  elif ch == ";" and bdepth == 0 and pdepth == 0:
+                      stmts.append("".join(cur))
+                      cur = []
+                  else:
+                      cur.append(ch)
+
+              atomic_aliases = {
+                  "std::atomic_uint64_t": "uint64_t",
+                  "std::atomic_uint32_t": "uint32_t",
+                  "std::atomic_int64_t": "int64_t",
+                  "std::atomic_int32_t": "int32_t",
+                  "std::atomic_size_t": "size_t",
+                  "std::atomic_bool": "bool",
+                  "std::atomic_int": "int",
+              }
+              fields = []
+              for raw in stmts:
+                  stmt = " ".join(raw.strip().split())
+                  stmt = re.sub(r"^(?:public|private|protected)\s*:\s*", "", stmt)
+                  if not stmt or "(" in stmt or stmt.startswith(("using ", "typedef ", "static ", "struct ", "class ", "enum ", "friend ")):
+                      continue
+                  ma = re.match(r"std::atomic\s*<\s*([^>]+?)\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\b", stmt)
+                  if ma:
+                      fields.append((ma.group(1).strip(), ma.group(2).strip(), True))
+                      continue
+                  matched_alias = False
+                  for alias, base_t in atomic_aliases.items():
+                      mal = re.match(re.escape(alias) + r"\s+([A-Za-z_][A-Za-z0-9_]*)\b", stmt)
+                      if mal:
+                          fields.append((base_t, mal.group(1).strip(), True))
+                          matched_alias = True
+                          break
+                  if matched_alias:
+                      continue
+                  mp = re.match(r"((?:const\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_:<> ]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\{|$)", stmt)
+                  if mp:
+                      ftype, fname = mp.group(1).strip(), mp.group(2).strip()
+                      fields.append((ftype, fname, False))
+
+              assert fields, f"No fields parsed from struct CompileActivity:\n{body}"
+              print("Parsed CompileActivity fields:", fields, flush=True)
+
+              accessor_code = None
+              for m in re.finditer(r"(?:const\s+)?CompileActivity\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", outside):
+                  if m.group(1) != "operator":
+                      accessor_code = f"  const auto& src = {m.group(1)}();"
+                      break
+              if not accessor_code:
+                  for m in re.finditer(r"(?:const\s+)?CompileActivity\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", outside):
+                      if m.group(1) != "operator":
+                          accessor_code = f"  const auto* src_ptr = {m.group(1)}();\n  if (!src_ptr) return out;\n  const auto& src = *src_ptr;"
+                          break
+              if not accessor_code:
+                  for m in re.finditer(r"static\s+(?:const\s+)?CompileActivity\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", body):
+                      if m.group(1) != "operator":
+                          accessor_code = f"  const auto& src = CompileActivity::{m.group(1)}();"
+                          break
+              if not accessor_code:
+                  for m in re.finditer(r"\b(?:extern|inline)\s+(?:const\s+)?CompileActivity\s+([A-Za-z_][A-Za-z0-9_]*)\s*[;{=]", outside):
+                      accessor_code = f"  const auto& src = {m.group(1)};"
+                      break
+              if not accessor_code:
+                  print("No global CompileActivity accessor in header; using empty fallback.", flush=True)
+                  accessor_code = "  static const CompileActivity kFallback{};\n  const auto& src = kFallback;"
+
+              struct_lines = [f"  {t} {n}{{}};" for t, n, _ in fields]
+              copy_lines = [
+                  f"  out.{n} = src.{n}.load(std::memory_order_relaxed);" if is_at else f"  out.{n} = src.{n};"
+                  for _, n, is_at in fields
+              ]
+              compat_block = (
+                  "\n// --- SleepingDogsiOS compatibility shim for newer XeniOS ---\n"
+                  "namespace xe::gpu::metal {\n"
+                  "struct CompileActivitySample {\n"
+                  + "\n".join(struct_lines) + "\n"
+                  "};\n"
+                  "inline CompileActivitySample SampleCompileActivity() {\n"
+                  "  CompileActivitySample out{};\n"
+                  + accessor_code + "\n"
+                  + "\n".join(copy_lines) + "\n"
+                  "  return out;\n"
+                  "}\n"
+                  "}  // namespace xe::gpu::metal\n"
+              )
+              last_endif = h.rfind("#endif")
+              if "#ifndef" in h and last_endif != -1:
+                  h = h[:last_endif] + compat_block + "\n" + h[last_endif:]
+              else:
+                  h = h + "\n" + compat_block
+              mca.write_text(h, encoding="utf-8")
+              print("=== Injected CompileActivitySample shim ===\n" + compat_block, flush=True)
+
+          # 2c) Make recompile.py fail non-zero if any source fails
+          rec = up / "metal-driver" / "recompile.py"
+          rs = rec.read_text(encoding="utf-8")
+          if "sys.exit(1 if failed else 0)" not in rs:
+              rec.write_text(rs.rstrip() + "\nsys.exit(1 if failed else 0)\n", encoding="utf-8")
+
+          # 2d) Patch build-ios.sh: show full recompile.py output & link optional libmbedtls/libboost_context
+          bs = up / "metal-driver" / "build-ios.sh"
+          bs_text = bs.read_text(encoding="utf-8").replace(" | tail -3", "")
+          extra_libs_snip = (
+              'EXTRA_LIBS=""\n'
+              'for optlib in libmbedtls.a libboost_context.a libzstd.a; do\n'
+              '  if [ -e "$LIB/$optlib" ]; then EXTRA_LIBS="$EXTRA_LIBS $LIB/$optlib"; fi\n'
+              'done\n'
+          )
+          if "EXTRA_LIBS" not in bs_text:
+              bs_text = bs_text.replace(
+                  "  $LIB/libglslang-spirv.a $LIB/libfmt.a $LIB/libsnappy.a $LIB/libxxhash.a $LIB/libzlib-ng.a \\",
+                  "  $LIB/libglslang-spirv.a $LIB/libfmt.a $LIB/libsnappy.a $LIB/libxxhash.a $LIB/libzlib-ng.a $EXTRA_LIBS \\",
+                  1,
+              )
+              bs_text = bs_text.replace("SYSROOT=", extra_libs_snip + "SYSROOT=", 1)
+          bs.write_text(bs_text, encoding="utf-8")
+          print("Patched recompile.py & build-ios.sh cleanly.", flush=True)
+          EOF
+
+          # Step 3: Build librexgpu-xenos-metal.dylib
           cd upstream
           XENIOS_SOURCE="$XS" XENIOS_BUILD="$XB" REXGLUE_SDK="$REXGLUE_SDK" \
             sh metal-driver/build-ios.sh
@@ -322,7 +547,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-ios-v5-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v6-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Build SleepingDogsiOS app & package IPA
         run: |
@@ -331,6 +556,7 @@ jobs:
           cmake -S ios-app -B local/build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
             -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
             -DREXGLUE_SDK="$REXGLUE_SDK" \
             -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
