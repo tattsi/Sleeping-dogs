@@ -243,17 +243,21 @@ jobs:
           git -C "$XS" submodule update --init --recursive --depth 1 -j"$NCPU" $SUBS || \
             git -C "$XS" submodule update --init --recursive -j"$NCPU" $SUBS
 
-          # Download pinned Slang shader compiler via xenia-build.py
+          # Download pinned Slang shader compiler and real data repos (game-patches with patch.py, etc.)
           (cd "$XS" && python3 ./xenia-build.py slang)
+          (cd "$XS" && python3 ./xenia-build.py fetchdata)
 
-          # Provide data_repos paths checked by cmake/ios/App.cmake at configure time
+          # Fallback stubs ONLY for any iOS-only data_repos paths not fetched by fetchdata
           mkdir -p "$XS/build/data_repos/SDL_GameControllerDB" \
                    "$XS/build/data_repos/game-patches/patches" \
                    "$XS/build/data_repos/xenia-manager-database/data/game-compatibility" \
                    "$XS/build/data_repos/x360db"
-          touch "$XS/build/data_repos/SDL_GameControllerDB/gamecontrollerdb.txt"
-          echo '{}' > "$XS/build/data_repos/x360db/games.json"
-          echo '{}' > "$XS/build/data_repos/xenia-manager-database/data/game-compatibility/dummy.json"
+          [ -f "$XS/build/data_repos/SDL_GameControllerDB/gamecontrollerdb.txt" ] || touch "$XS/build/data_repos/SDL_GameControllerDB/gamecontrollerdb.txt"
+          [ -f "$XS/build/data_repos/x360db/games.json" ] || echo '{}' > "$XS/build/data_repos/x360db/games.json"
+          if [ -z "$(ls -A "$XS/build/data_repos/xenia-manager-database/data/game-compatibility" 2>/dev/null)" ]; then
+            echo '{}' > "$XS/build/data_repos/xenia-manager-database/data/game-compatibility/dummy.json"
+          fi
+          ls -la "$XS/build/data_repos/game-patches"
 
           # Step 1: Build native macOS xenia-shader-cc (exact recipe from XeniOS apple-publish.yml)
           cmake -S "$XS" -B "$HOST_BUILD" -G Ninja \
