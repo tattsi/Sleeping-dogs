@@ -159,9 +159,9 @@ jobs:
             git -C local/rexglue-source apply "$PWD/$patch"
           done
 
-      - name: Cache ReXGlue iOS runtime
+      - name: Restore ReXGlue iOS runtime cache
         id: cache-rexglue
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: upstream/local/rexglue-source/out/ios-arm64
           key: rexglue-ios-v0.13.1-${{ hashFiles('upstream/runtime-patches/*.patch') }}
@@ -183,42 +183,90 @@ jobs:
             rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
             rexapu-sdl3 rexhid-sdl3 rexui-sdl3
           mkdir -p local/rexglue-source/out/ios-arm64
-          find local/rexglue-source/out/build/ios-arm64 -name "*.dylib" -exec cp -a {} local/rexglue-source/out/ios-arm64/ \;
+          find local/rexglue-source/out/build/ios-arm64 -name "*.dylib" -exec cp -L {} local/rexglue-source/out/ios-arm64/ \;
           ls -lh local/rexglue-source/out/ios-arm64
 
-      - name: Cache XeniOS Metal driver
+      - name: Save ReXGlue iOS runtime cache immediately
+        if: steps.cache-rexglue.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream/local/rexglue-source/out/ios-arm64
+          key: rexglue-ios-v0.13.1-${{ hashFiles('upstream/runtime-patches/*.patch') }}
+
+      - name: Restore XeniOS Metal driver cache
         id: cache-metal
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-          key: xenios-metal-0761cac-${{ hashFiles('upstream/metal-driver/**') }}
+          key: xenios-metal-ios-v2-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Build XeniOS & Metal driver
         if: steps.cache-metal.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          git clone https://github.com/xenios-jp/XeniOS.git "$PWD/deps/XeniOS"
-          git -C "$PWD/deps/XeniOS" checkout 0761cac
-          git -C "$PWD/deps/XeniOS" submodule update --init --recursive
-
           XS="$PWD/deps/XeniOS"
           XB="$XS/ios-release-build"
+
+          git clone https://github.com/xenios-jp/XeniOS.git "$XS"
+          git -C "$XS" fetch --all --tags || true
+          if git -C "$XS" cat-file -e 0761cac^{commit} 2>/dev/null; then
+            echo "Checking out pinned XeniOS commit 0761cac"
+            git -C "$XS" checkout 0761cac
+          else
+            echo "Commit 0761cac not in remote history; using default branch HEAD:"
+            git -C "$XS" rev-parse --short HEAD
+          fi
+          git -C "$XS" submodule update --init --recursive
+
+          # Download pinned Slang shader compiler required by XeniOS CMake
+          if [ -f "$XS/xb" ]; then
+            chmod +x "$XS/xb"
+            (cd "$XS" && ./xb slang) || true
+          fi
+          SLANGC=$(find "$XS/.slang" -type f -name slangc 2>/dev/null | head -n 1 || true)
+          CMAKE_EXTRA=()
+          if [ -n "$SLANGC" ]; then
+            echo "Found slangc: $SLANGC"
+            export SLANGC_PATH="$SLANGC"
+            CMAKE_EXTRA+=(-DSLANGC_PATH="$SLANGC")
+          fi
+
+          TOOLCHAIN=$(find "$XS/cmake" -maxdepth 3 -iname "*ios*toolchain*.cmake" 2>/dev/null | head -n 1 || true)
+          if [ -n "$TOOLCHAIN" ]; then
+            echo "Using XeniOS iOS toolchain: $TOOLCHAIN"
+            CMAKE_EXTRA+=(-DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN")
+          else
+            CMAKE_EXTRA+=(
+              -DCMAKE_SYSTEM_NAME=iOS
+              -DCMAKE_OSX_SYSROOT=iphoneos
+              -DCMAKE_OSX_ARCHITECTURES=arm64
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+            )
+          fi
+
           cmake -S "$XS" -B "$XB" -G Ninja \
-            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            "${CMAKE_EXTRA[@]}" \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+
           cmake --build "$XB" --parallel "$(sysctl -n hw.ncpu)" --target \
             xenia-gpu xenia-ui-metal xenia-ui xenia-base
 
           mkdir -p "$XB/obj/iOS"
-          if ! ls "$XB/obj/iOS/"*.a >/dev/null 2>&1; then
-            find "$XB" -name "*.a" -exec ln -sf {} "$XB/obj/iOS/" \;
-          fi
+          find "$XB" -name "*.a" -exec ln -sf {} "$XB/obj/iOS/" \;
+          ls -lh "$XB/obj/iOS"
 
           cd upstream
           XENIOS_SOURCE="$XS" XENIOS_BUILD="$XB" REXGLUE_SDK="$REXGLUE_SDK" \
             sh metal-driver/build-ios.sh
+
+      - name: Save XeniOS Metal driver cache immediately
+        if: steps.cache-metal.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+          key: xenios-metal-ios-v2-${{ hashFiles('upstream/metal-driver/**') }}
 
       - name: Build SleepingDogsiOS app & package IPA
         run: |
